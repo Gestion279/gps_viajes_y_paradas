@@ -969,7 +969,7 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
     </label>
 
     <button class="icon-btn primary" id="btnExport" disabled title="Descarga un resumen en Excel, aplicando los filtros activos (Dispositivo, Grupo, Geo-Zona, Mes y Año, Días, Período y Horas)">Descargar resumen (.xlsx)</button>
-    <button class="icon-btn primary" id="btnExportPdf" disabled title="Descarga un informe en PDF con todas las hojas del panel (Resumen, Vehículos, Regiones, Geo-Zonas, Históricos, Pernotes y Clientes), aplicando los filtros activos, para auditoría y toma de decisiones">Descargar informe (.pdf)</button>
+    <button class="icon-btn primary" id="btnExportPdf" disabled title="Descarga un informe en PDF con todas las hojas del panel (Resumen de flota, Permanencias en Geo-Zonas, Históricos, Análisis de intervenciones por Cliente y Pernotes y primer destino), aplicando los filtros activos, para auditoría y toma de decisiones">Descargar informe (.pdf)</button>
     <button class="icon-btn primary" id="btnGuardar" disabled title="Descarga una copia de este panel con los datos y los filtros actualmente elegidos ya fijados: se abre siempre así, sin depender de la conexión a Supabase">Guardar vista (.html)</button>
   </div>
 </header>
@@ -4295,29 +4295,71 @@ function exportSummary(){
 
 /* ============================================================
    EXPORTAR INFORME COMPLETO (.pdf) — para auditoría
-   Reúne, en un único PDF, la información de todas las hojas/pestañas
-   del panel (Resumen, Vehículos, Regiones, Geo-Zonas, Pernotes e
-   Intervenciones por Cliente), respetando los filtros activos.
+   Reúne, en un único PDF, TODAS las hojas/pestañas del panel, en el
+   mismo orden en que aparecen en pantalla y respetando los filtros
+   activos:
+     1. Resumen de flota (KPIs, ranking de regiones, gráficos,
+        vehículos con uso fuera de lo normal y detalle por vehículo)
+     2. Permanencias en Geo-Zonas (KPIs y ranking completo)
+     3. Históricos (todos los viajes y paradas, vehículo por vehículo)
+     4. Análisis de intervenciones por Cliente (KPIs generales y de
+        guardia, indicadores por grupo, TTI, rankings, análisis
+        automático, fichas de Geo-Zonas y línea temporal completa)
+     5. Pernotes y primer destino (KPIs, lugares de pernote, resumen
+        por vehículo y detalle noche a noche)
+   Los mapas interactivos no se pueden volcar a PDF: en su lugar se
+   incluyen las tablas con la información que muestran. Los buscadores
+   de cada pestaña NO se aplican: se exportan todos los registros.
    ============================================================ */
-function pdfSectionTitle(doc, text, y){
-  doc.setFont(undefined, 'bold');
-  doc.setFontSize(13);
-  doc.setTextColor(10,64,134);
-  doc.text(text, 40, y);
-  doc.setTextColor(20,20,20);
-  doc.setFont(undefined, 'normal');
-  return y + 8;
+const PDF_BLUE = [10,64,134];
+
+function pdfTxt(v){
+  if(v===null || v===undefined) return '—';
+  const s = String(v).trim();
+  return s === '' ? '—' : s;
 }
 
-function pdfEnsureAutotableFinalY(doc, fallback){
-  return (doc.lastAutoTable && doc.lastAutoTable.finalY) ? doc.lastAutoTable.finalY : fallback;
+function pdfCoord(n){
+  return (typeof n === 'number' && !isNaN(n)) ? n.toFixed(5) : '—';
+}
+
+// Dibuja un gráfico de Chart.js fuera de pantalla y lo devuelve como imagen
+// PNG (no depende de que la pestaña Resumen esté abierta o ya dibujada).
+function pdfChartImage(config, width, height){
+  if(typeof Chart === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  canvas.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;`;
+  document.body.appendChild(canvas);
+  let chart = null;
+  try{
+    config.options = Object.assign({}, config.options || {}, { responsive:false, animation:false, devicePixelRatio:2 });
+    config.plugins = (config.plugins || []).concat([{
+      id:'pdfWhiteBg',
+      beforeDraw(c){
+        const ctx = c.ctx;
+        ctx.save();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.restore();
+      }
+    }]);
+    chart = new Chart(canvas, config);
+    return canvas.toDataURL('image/png');
+  } catch(e){
+    console.warn('No se pudo dibujar el gráfico para el PDF:', e);
+    return null;
+  } finally {
+    if(chart) chart.destroy();
+    canvas.remove();
+  }
 }
 
 function exportPdfReport(){
-
   if(state.vehicles.size===0) return;
-  if(typeof window.jspdf === 'undefined'){
-    alert('No se pudo cargar el generador de PDF. Verificá tu conexión a internet e intentá de nuevo.');
+  if(typeof window.jspdf === 'undefined' || !window.jspdf.jsPDF){
+    alert('No se pudo cargar el generador de PDF. Recargá la página e intentá de nuevo.');
     return;
   }
 
@@ -4325,206 +4367,612 @@ function exportPdfReport(){
   els.btnExportPdf.disabled = true;
   els.btnExportPdf.textContent = 'Generando informe…';
 
-  try {
-    const vehicles = filteredVehicles();
-    const { days } = activePeriod();
-    const filterLines = buildFilterSummaryLines();
-    const geoRows = buildGeoZoneStats(vehicles);
-    const { summary: pernoteSummary } = buildPernotesData(vehicles);
-    const interventions = buildInterventions(vehicles);
-    const generalCl = buildGeneralSummaryClientes(interventions);
-    const groupSummary = buildGroupSummary(interventions);
-    const geoStatsCl = buildClienteGeoStats(interventions);
-
-    const { jsPDF } = window.jspdf;
-    const doc = new jsPDF({ unit:'pt', format:'a4' });
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const pageHeight = doc.internal.pageSize.getHeight();
-    const marginX = 40;
-
-    function ensureSpace(y, needed){
-      if(y + needed > pageHeight - 50){ doc.addPage(); return 50; }
-      return y;
+  // Pequeña pausa para que el navegador muestre "Generando informe…"
+  // antes del cálculo (con muchos datos puede tardar unos segundos).
+  setTimeout(function(){
+    try {
+      buildPdfReport();
+    } catch(e){
+      console.error('Error generando el informe PDF:', e);
+      alert('Ocurrió un error generando el informe en PDF. Revisá la consola del navegador para más detalles.');
+    } finally {
+      els.btnExportPdf.disabled = false;
+      els.btnExportPdf.textContent = originalLabel;
     }
+  }, 30);
+}
 
-    // ---- Portada / encabezado ----
-    doc.setFontSize(18);
-    doc.setTextColor(10,64,134);
+function buildPdfReport(){
+  const vehicles = filteredVehicles();
+  const { days } = activePeriod();
+  const generatedAt = new Date().toLocaleString('es-AR');
+
+  // Filtro de cliente de la pestaña "Clientes" (chips Todos/Telefónica/Claro/ARSAT)
+  const chipInfo = state.clientesFiltro === 'todos' ? null : clientGroupInfo(state.clientesFiltro);
+  const filterLines = buildFilterSummaryLines();
+  filterLines.push(['Cliente (pestaña Clientes)', chipInfo ? chipInfo.label : 'Todos']);
+
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ orientation:'landscape', unit:'pt', format:'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const M = 36;                       // margen lateral
+  const TOP = 56;                     // inicio del contenido (debajo del encabezado)
+  const BOTTOM = 40;                  // espacio reservado al pie de página
+  const contentW = pageWidth - M*2;
+  const sheets = [];                  // { title, desc, page }
+  let y = TOP;
+
+  const baseTable = {
+    theme:'striped',
+    headStyles:{ fillColor:PDF_BLUE, textColor:255, fontStyle:'bold' },
+    styles:{ fontSize:8, cellPadding:3, overflow:'linebreak' },
+    margin:{ left:M, right:M, top:TOP, bottom:BOTTOM }
+  };
+
+  function table(opts){
+    doc.autoTable(Object.assign({}, baseTable, { startY:y }, opts, {
+      styles: Object.assign({}, baseTable.styles, opts.styles || {}),
+      headStyles: Object.assign({}, baseTable.headStyles, opts.headStyles || {}),
+      margin: Object.assign({}, baseTable.margin, opts.margin || {})
+    }));
+    y = doc.lastAutoTable.finalY + 14;
+  }
+
+  function ensureSpace(needed){
+    if(y + needed > pageHeight - BOTTOM){ doc.addPage(); y = TOP; }
+  }
+
+  function newSheet(title, desc){
+    doc.addPage();
+    y = TOP;
+    const page = doc.internal.getNumberOfPages();
+    sheets.push({ title, desc, page });
+    try{ doc.outline.add(null, `${sheets.length}. ${title}`, { pageNumber: page }); } catch(e){}
+    doc.setFillColor(...PDF_BLUE);
+    doc.rect(M, y, contentW, 30, 'F');
     doc.setFont(undefined, 'bold');
-    doc.text('Informe de Auditoría — Flota GPS', marginX, 50);
+    doc.setFontSize(14);
+    doc.setTextColor(255,255,255);
+    doc.text(`Hoja ${sheets.length} · ${title}`, M + 12, y + 20);
     doc.setFont(undefined, 'normal');
-    doc.setFontSize(10);
-    doc.setTextColor(90,90,90);
-    doc.text(`Generado: ${new Date().toLocaleString('es-AR')}`, marginX, 68);
     doc.setTextColor(20,20,20);
+    y += 44;
+  }
 
-    doc.autoTable({
-      startY: 84,
-      head: [['Filtro', 'Valor aplicado']],
-      body: filterLines,
-      theme: 'grid',
-      headStyles: { fillColor: [10,64,134] },
-      styles: { fontSize: 9, cellPadding: 4 },
-      margin: { left: marginX, right: marginX }
-    });
+  function section(text){
+    ensureSpace(70);
+    doc.setFont(undefined, 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(...PDF_BLUE);
+    doc.text(text, M, y + 10);
+    doc.setFont(undefined, 'normal');
+    doc.setTextColor(20,20,20);
+    y += 18;
+  }
 
-    // ---- Resumen general ----
-    let y = pdfEnsureAutotableFinalY(doc, 84) + 20;
-    y = pdfSectionTitle(doc, '1. Resumen general', y);
-    const generalBody = [
-      ['Vehículos', vehicles.length],
-      ['Km totales', fmtNum(vehicles.reduce((s,v)=>s+v.metrics.km,0),0)],
-      ['Viajes totales', fmtNum(vehicles.reduce((s,v)=>s+v.metrics.tripCount,0),0)],
-      ['Paradas totales', fmtNum(vehicles.reduce((s,v)=>s+v.metrics.stopCount,0),0)]
-    ];
-    doc.autoTable({
-      startY: y, body: generalBody, theme: 'plain',
-      styles: { fontSize: 10, cellPadding: 3 },
-      margin: { left: marginX, right: marginX }
-    });
+  function note(text){
+    doc.setFontSize(8.5);
+    const lines = doc.splitTextToSize(text, contentW);
+    ensureSpace(lines.length*11 + 4);
+    doc.setTextColor(100,100,100);
+    doc.text(lines, M, y + 8);
+    doc.setTextColor(20,20,20);
+    y += lines.length*11 + 8;
+  }
 
-    // ---- Por vehículo ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 80);
-    y = pdfSectionTitle(doc, '2. Detalle por vehículo', y);
-    const { p10, p90 } = computePercentiles(vehicles);
-    const vehBody = vehicles.map(v=>{
-      let estado = 'Normal';
-      if(v.metrics.kmPerDay <= p10) estado = 'Uso muy bajo';
-      else if(v.metrics.kmPerDay >= p90) estado = 'Uso muy alto';
-      return [
-        v.label, v.region, fmtNum(v.metrics.tripCount,0), fmtNum(v.metrics.km,1),
-        fmtNum(v.metrics.kmPerDay,1), fmtNum(v.metrics.pctMov,1)+'%',
-        fmtNum(v.metrics.stopCount,0), fmtNum(v.metrics.longStops,0), estado
-      ];
-    }).sort((a,b)=> parseFloat(b[3])-parseFloat(a[3]));
-    doc.autoTable({
-      startY: y,
-      head: [['Vehículo','Región','Viajes','Km','Km/día','% mov.','Paradas','Paradas +8h','Estado']],
-      body: vehBody, theme: 'striped', headStyles:{ fillColor:[10,64,134] },
-      styles:{ fontSize:8, cellPadding:3 }, margin:{ left:marginX, right:marginX }
-    });
-
-    // ---- Por región ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 80);
-    y = pdfSectionTitle(doc, '3. Detalle por región', y);
-    const regBody = buildRegionRowsFromVehicles(vehicles, days).map(r=>[
-      r.region, fmtNum(r.vehiculos,0), fmtNum(r.km,0), fmtNum(r.kmDia,1), fmtNum(r.pctMov,1)+'%', fmtNum(r.viajes,0)
-    ]);
-    doc.autoTable({
-      startY: y,
-      head: [['Región','Vehículos','Km totales','Km/día por vehículo','% en movimiento','Viajes']],
-      body: regBody, theme:'striped', headStyles:{ fillColor:[10,64,134] },
-      styles:{ fontSize:9, cellPadding:3 }, margin:{ left:marginX, right:marginX }
-    });
-
-    // ---- Geo-Zonas ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 80);
-    y = pdfSectionTitle(doc, '4. Permanencias en Geo-Zonas', y);
-    const geoBody = geoRows.map(r=>[
-      r.label, r.regiones, fmtNum(r.visits,0), fmtNum(r.vehiculos,0),
-      fmtNum(r.totalMin/60,1), fmtNum(r.avgMin/60,1), fmtNum(r.longStops,0), r.perfil
-    ]);
-    doc.autoTable({
-      startY: y,
-      head: [['Geo-Zona','Región(es)','Visitas','Vehículos','Tiempo total (h)','Prom./visita (h)','Paradas +8h','Perfil']],
-      body: geoBody, theme:'striped', headStyles:{ fillColor:[10,64,134] },
-      styles:{ fontSize:8, cellPadding:3 }, margin:{ left:marginX, right:marginX }
-    });
-
-    // ---- Pernotes ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 80);
-    y = pdfSectionTitle(doc, '5. Pernotes por vehículo', y);
-    const pnBody = pernoteSummary.map(r=>[
-      r.vehiculo, r.region, r.lugarHabitual, fmtNum(r.nochesEnHabitual,0), fmtNum(r.totalNoches,0),
-      fmtNum(r.pctHabitual,0)+'%', fmtNum(r.lugaresDistintos,0), r.primerDestinoFrecuente
-    ]);
-    doc.autoTable({
-      startY: y,
-      head: [['Vehículo','Región','Lugar habitual','Noches en habitual','Noches totales','% habitual','Lugares distintos','Destino frecuente']],
-      body: pnBody, theme:'striped', headStyles:{ fillColor:[10,64,134] },
-      styles:{ fontSize:8, cellPadding:3 }, margin:{ left:marginX, right:marginX }
-    });
-
-    // ---- Clientes: resumen general y por grupo ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 100);
-    y = pdfSectionTitle(doc, '6. Intervenciones por cliente (SITIO / CLARO / ARSAT)', y);
-    doc.autoTable({
-      startY: y, theme:'plain', styles:{ fontSize:10, cellPadding:3 },
-      body: [
-        ['Visitas totales', fmtNum(generalCl.visitas,0)],
-        ['Geo-Zonas visitadas', fmtNum(generalCl.geozonas,0)],
-        ['Vehículos involucrados', fmtNum(generalCl.vehiculos,0)],
-        ['Permanencia promedio', fmtNum(generalCl.permAvgMin,0)+' min'],
-        ['Km totales de traslado', fmtNum(generalCl.kmTotal,0)+' km']
-      ],
-      margin:{ left:marginX, right:marginX }
-    });
-    y = pdfEnsureAutotableFinalY(doc, y) + 12;
-    const clGrupoBody = groupSummary.map(g=>[
-      g.label, fmtNum(g.visits,0), fmtNum(g.geozonas,0), fmtNum(g.vehiculos,0),
-      fmtNum(g.avgPermMin,0), fmtNum(g.avgArrivalMin,0)
-    ]);
-    doc.autoTable({
-      startY: y,
-      head: [['Grupo','Visitas','Geo-Zonas','Vehículos','Permanencia prom. (min)','Llegada prom. (min)']],
-      body: clGrupoBody, theme:'striped', headStyles:{ fillColor:[10,64,134] },
-      styles:{ fontSize:9, cellPadding:3 }, margin:{ left:marginX, right:marginX }
-    });
-
-    // ---- Clientes: ranking por sitio ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 80);
-    y = pdfSectionTitle(doc, '7. Ranking de sitios más visitados', y);
-    const geoStatsClRanking = geoStatsCl.slice(0,40);
-    const clGeoBody = geoStatsClRanking.map(g=>[
-      g.label, g.grupoLabel, fmtNum(g.visits,0), fmtNum(g.vehiculos.length,0), fmtNum(g.avgPermMin,0)
-    ]);
-    doc.autoTable({
-      startY: y,
-      head: [['Sitio','Grupo','Visitas','Vehículos','Permanencia prom. (min)']],
-      body: clGeoBody, theme:'striped', headStyles:{ fillColor:[10,64,134] },
-      styles:{ fontSize:9, cellPadding:3 }, margin:{ left:marginX, right:marginX }
-    });
-
-    // ---- Conclusiones automáticas ----
-    y = pdfEnsureAutotableFinalY(doc, y) + 20;
-    y = ensureSpace(y, 60);
-    y = pdfSectionTitle(doc, '8. Conclusiones', y);
-    const vehRankingCl = buildVehicleRankingClientes(interventions);
-    const conclusiones = buildConclusiones(interventions, groupSummary, geoStatsCl, vehRankingCl);
-    doc.setFontSize(9.5);
-    doc.setTextColor(30,30,30);
-    const maxWidth = pageWidth - marginX*2;
-    conclusiones.forEach(line=>{
-      const wrapped = doc.splitTextToSize('• ' + line, maxWidth);
-      y = ensureSpace(y, wrapped.length*12);
-      doc.text(wrapped, marginX, y);
+  function bullets(lines){
+    doc.setFontSize(9);
+    lines.forEach(line=>{
+      const wrapped = doc.splitTextToSize('• ' + line, contentW);
+      ensureSpace(wrapped.length*12 + 4);
+      doc.setTextColor(30,30,30);
+      doc.text(wrapped, M, y + 9);
       y += wrapped.length*12 + 4;
     });
-
-    // ---- Pie de página con numeración ----
-    const pageCount = doc.internal.getNumberOfPages();
-    for(let i=1; i<=pageCount; i++){
-      doc.setPage(i);
-      doc.setFontSize(8);
-      doc.setTextColor(140,140,140);
-      doc.text(`Panel de Viajes y Paradas — Flota GPS · Página ${i} de ${pageCount}`, marginX, doc.internal.pageSize.getHeight()-20);
-    }
-
-    const fname = `Informe_Auditoria_Flota_${new Date().toISOString().slice(0,10)}.pdf`;
-    doc.save(fname);
-  } catch(e){
-    console.error('Error generando el informe PDF:', e);
-    alert('Ocurrió un error generando el informe en PDF. Revisá la consola del navegador para más detalles.');
-  } finally {
-    els.btnExportPdf.disabled = false;
-    els.btnExportPdf.textContent = originalLabel;
+    y += 8;
   }
+
+  // Fila de tarjetas KPI, igual que en el panel: título, valor y aclaración.
+  function kpis(items){
+    ensureSpace(70);
+    table({
+      theme:'grid',
+      head:[items.map(i=>i.label)],
+      body:[items.map(i=>pdfTxt(i.value)), items.map(i=>i.sub || '')],
+      headStyles:{ fillColor:[236,241,248], textColor:[60,70,90], fontSize:8 },
+      styles:{ halign:'center', valign:'middle', lineColor:[220,226,235], lineWidth:0.5 },
+      didParseCell: d=>{
+        if(d.section !== 'body') return;
+        if(d.row.index === 0){
+          d.cell.styles.fontSize = 13;
+          d.cell.styles.fontStyle = 'bold';
+          d.cell.styles.textColor = PDF_BLUE;
+        } else {
+          d.cell.styles.fontSize = 7.5;
+          d.cell.styles.textColor = [110,110,110];
+        }
+      }
+    });
+  }
+
+  // Dos rankings lado a lado (como las tarjetas de la pestaña Clientes).
+  function rankingPair(a, b){
+    const colW = (contentW - 16) / 2;
+    const rowsMax = Math.max(a.rows.length, b.rows.length, 1);
+    ensureSpace(Math.min(44 + rowsMax*15, pageHeight - TOP - BOTTOM));
+    const startY = y;
+    const startPage = doc.internal.getCurrentPageInfo().pageNumber;
+    let endPage = startPage, endY = startY;
+    [a, b].forEach((r, i)=>{
+      doc.setPage(startPage);
+      const left = M + i*(colW + 16);
+      doc.setFont(undefined, 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(...PDF_BLUE);
+      doc.text(r.title, left, startY + 9);
+      doc.setFont(undefined, 'normal');
+      doc.setFontSize(7.5);
+      doc.setTextColor(110,110,110);
+      doc.text(r.sub, left, startY + 20);
+      doc.setTextColor(20,20,20);
+      doc.autoTable(Object.assign({}, baseTable, {
+        startY: startY + 26,
+        head:[['#', r.colLabel, r.valLabel]],
+        body: r.rows.length ? r.rows.map((x,k)=>[k+1, x[0], x[1]]) : [['', 'Sin datos', '']],
+        tableWidth: colW,
+        margin:{ left:left, right:pageWidth - left - colW, top:TOP, bottom:BOTTOM },
+        styles:{ fontSize:7.5, cellPadding:2.5, overflow:'linebreak' },
+        columnStyles:{ 0:{ cellWidth:20, halign:'right' }, 2:{ cellWidth:70, halign:'right' } }
+      }));
+      const p = doc.internal.getCurrentPageInfo().pageNumber;
+      const f = doc.lastAutoTable.finalY;
+      if(p > endPage){ endPage = p; endY = f; }
+      else if(p === endPage && f > endY){ endY = f; }
+    });
+    doc.setPage(endPage);
+    y = endY + 16;
+  }
+
+  /* ---------------- Portada ---------------- */
+  doc.setFontSize(20);
+  doc.setTextColor(...PDF_BLUE);
+  doc.setFont(undefined, 'bold');
+  doc.text('Informe de Auditoría — Flota GPS', M, 54);
+  doc.setFont(undefined, 'normal');
+  doc.setFontSize(10);
+  doc.setTextColor(90,90,90);
+  doc.text(`Generado: ${generatedAt}`, M, 72);
+  doc.text(`Datos cargados: ${state.vehicles.size} vehículos · período ${state.periodLabel || '—'} (${fmtNum(state.periodDays,1)} días) · ${vehicles.length} vehículo(s) dentro de los filtros`, M, 86);
+  doc.setTextColor(20,20,20);
+  // El índice (con números de página) se dibuja al final, cuando ya se
+  // conocen las páginas; acá solo se le reserva el lugar.
+  const tocY = 100;
+  y = tocY + 165;
+  section('Filtros aplicados');
+  table({
+    head:[['Filtro', 'Valor aplicado']],
+    body: filterLines,
+    theme:'grid',
+    styles:{ fontSize:9, cellPadding:4 },
+    columnStyles:{ 0:{ cellWidth:170, fontStyle:'bold' } }
+  });
+  note('Todas las hojas respetan los filtros indicados arriba. Los buscadores de texto de cada pestaña no se aplican: se exportan todos los registros. Los mapas interactivos no pueden incluirse en un PDF; en su lugar se incluyen las tablas con los datos y coordenadas que muestran.');
+
+  /* ============ HOJA 1 · RESUMEN DE FLOTA ============ */
+  newSheet('Resumen de flota', 'KPIs, ranking de regiones, gráficos, vehículos fuera de lo normal y detalle por vehículo');
+
+  const kmTot = vehicles.reduce((s,v)=>s+v.metrics.km,0);
+  const viajesTot = vehicles.reduce((s,v)=>s+v.metrics.tripCount,0);
+  const movMin = vehicles.reduce((s,v)=>s+v.metrics.movMin,0);
+  const stopMin = vehicles.reduce((s,v)=>s+v.metrics.stopMin,0);
+  const pctMovTot = (movMin+stopMin)>0 ? movMin/(movMin+stopMin)*100 : 0;
+  const guardia = computeGuardiaTripStats(vehicles);
+  kpis([
+    { label:'Km recorridos', value: fmtNum(kmTot,0)+' km', sub:`${fmtNum(kmTot/Math.max(days,0.1),0)} km/día en total` },
+    { label:'Viajes registrados', value: fmtNum(viajesTot,0), sub:`${fmtNum(viajesTot/Math.max(vehicles.length,1),1)} viajes/vehículo` },
+    { label:'Vehículos activos', value: fmtNum(vehicles.length,0), sub:`de ${state.vehicles.size} vehículos en la flota` },
+    { label:'Tiempo en movimiento', value: fmtNum(pctMovTot,1)+'%', sub:`${fmtHours(movMin)} en movimiento / ${fmtHours(stopMin)} detenido` },
+    { label:'Km de guardia', value: fmtNum(guardia.km,0)+' km', sub:'Entre 18:00 y 07:00 del día siguiente' },
+    { label:'Horas de guardia', value: fmtNum(guardia.horas,1)+' h', sub:'Entre 18:00 y 07:00 del día siguiente' }
+  ]);
+
+  section('Ranking de regiones');
+  note('Promedios por vehículo y por día.');
+  const regRows = buildRegionRowsFromVehicles(vehicles, days);
+  table({
+    head:[['Región','Vehículos','Km totales','Km/día por vehículo','% en movimiento','Viajes']],
+    body: regRows.length ? regRows.map(r=>[
+      r.region, fmtNum(r.vehiculos,0), fmtNum(r.km,0), fmtNum(r.kmDia,1), fmtNum(r.pctMov,1)+'%', fmtNum(r.viajes,0)
+    ]) : [['Sin datos','','','','','']],
+    styles:{ fontSize:9 }
+  });
+
+  // Gráficos: Km por región y Viajes por día (mismos datos que el panel)
+  const kmByRegion = new Map();
+  vehicles.forEach(v=>kmByRegion.set(v.region, (kmByRegion.get(v.region)||0) + v.metrics.km));
+  const kmEntries = Array.from(kmByRegion.entries()).sort((a,b)=>b[1]-a[1]);
+  const viajesByDay = new Map();
+  vehicles.forEach(v=>v.trips.forEach(t=>{
+    if(!t.inicio) return;
+    const d = t.inicio.toISOString().slice(0,10);
+    viajesByDay.set(d, (viajesByDay.get(d)||0) + 1);
+  }));
+  const dayKeys = Array.from(viajesByDay.keys()).sort();
+  const dayLabel = d=>{ const p = d.split('-'); return `${p[2]}/${p[1]}`; };
+
+  const chartW = (contentW - 16) / 2, chartH = 190;
+  const imgKm = pdfChartImage({
+    type:'bar',
+    data:{ labels: kmEntries.map(e=>e[0]), datasets:[{ label:'Km recorridos', data: kmEntries.map(e=>Math.round(e[1])), backgroundColor:'#0A4086', borderRadius:4, maxBarThickness:46 }] },
+    options:{ plugins:{ legend:{display:false} }, scales:{ y:{ beginAtZero:true, grid:{color:'#E2E6ED'} }, x:{ grid:{display:false} } } }
+  }, 620, 320);
+  const imgViajes = pdfChartImage({
+    type:'line',
+    data:{ labels: dayKeys.map(dayLabel), datasets:[{ label:'Viajes', data: dayKeys.map(d=>viajesByDay.get(d)), borderColor:'#4C86C4', backgroundColor:'rgba(76,134,196,.12)', fill:true, tension:.25, pointRadius:2 }] },
+    options:{ plugins:{ legend:{display:false} }, scales:{ y:{ beginAtZero:true, grid:{color:'#E2E6ED'} }, x:{ grid:{display:false}, ticks:{ maxRotation:0, autoSkip:true, maxTicksLimit:10 } } } }
+  }, 620, 320);
+
+  if(imgKm || imgViajes){
+    ensureSpace(chartH + 30);
+    doc.setFont(undefined, 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(...PDF_BLUE);
+    doc.text('Km por región', M, y + 10);
+    doc.text('Viajes por día', M + chartW + 16, y + 10);
+    doc.setFont(undefined, 'normal');
+    doc.setTextColor(20,20,20);
+    if(imgKm) doc.addImage(imgKm, 'PNG', M, y + 18, chartW, chartH);
+    if(imgViajes) doc.addImage(imgViajes, 'PNG', M + chartW + 16, y + 18, chartW, chartH);
+    y += chartH + 30;
+  }
+
+  section('Km por región (valores del gráfico)');
+  table({
+    head:[['Región','Km recorridos']],
+    body: kmEntries.length ? kmEntries.map(e=>[e[0], fmtNum(e[1],0)]) : [['Sin datos','']],
+    tableWidth: 320, styles:{ fontSize:8.5 },
+    columnStyles:{ 1:{ halign:'right' } }
+  });
+
+  section('Viajes por día (valores del gráfico)');
+  if(dayKeys.length){
+    const PER_ROW = 16;
+    for(let i=0; i<dayKeys.length; i+=PER_ROW){
+      const chunk = dayKeys.slice(i, i+PER_ROW);
+      table({
+        theme:'grid',
+        head:[chunk.map(dayLabel)],
+        body:[chunk.map(d=>fmtNum(viajesByDay.get(d),0))],
+        styles:{ fontSize:7.5, halign:'center', cellPadding:2.5 },
+        headStyles:{ fontSize:7.5, halign:'center' },
+        tableWidth: Math.min(contentW, chunk.length * (contentW/PER_ROW))
+      });
+      y -= 8;
+    }
+    y += 8;
+  } else {
+    note('Sin viajes en el período y filtros actuales.');
+  }
+
+  section('Vehículos con uso fuera de lo normal');
+  note('Detectado por km/día respecto a la media de su región (percentil 10 / 90).');
+  const { p10, p90 } = computePercentiles(vehicles);
+  const anomRows = vehicles.map(v=>{
+    let estado = 'normal';
+    if(v.metrics.kmPerDay <= p10) estado = 'low';
+    else if(v.metrics.kmPerDay >= p90) estado = 'high';
+    return { v, estado };
+  }).filter(r=>r.estado!=='normal')
+    .sort((a,b)=> (a.estado==='low'?a.v.metrics.kmPerDay:-a.v.metrics.kmPerDay) - (b.estado==='low'?b.v.metrics.kmPerDay:-b.v.metrics.kmPerDay));
+  table({
+    head:[['Vehículo','Región','Viajes','Km totales','Km/día','% en movimiento','Estado']],
+    body: anomRows.length ? anomRows.map(({v,estado})=>[
+      v.label, v.region, fmtNum(v.metrics.tripCount,0), fmtNum(v.metrics.km,0),
+      fmtNum(v.metrics.kmPerDay,1), fmtNum(v.metrics.pctMov,1)+'%', estado==='low' ? 'Uso muy bajo' : 'Uso muy alto'
+    ]) : [['No se detectaron vehículos fuera de rango con el filtro actual.','','','','','','']]
+  });
+
+  section('Detalle por vehículo');
+  const vehBody = vehicles.map(v=>{
+    let estado = 'Normal';
+    if(v.metrics.kmPerDay <= p10) estado = 'Uso muy bajo';
+    else if(v.metrics.kmPerDay >= p90) estado = 'Uso muy alto';
+    return { km: v.metrics.km, row: [
+      v.label, v.region, fmtNum(v.metrics.tripCount,0), fmtNum(v.metrics.km,1),
+      fmtNum(v.metrics.kmPerDay,1), fmtNum(v.metrics.pctMov,1)+'%',
+      fmtNum(v.metrics.stopCount,0), fmtNum(v.metrics.longStops,0), estado
+    ]};
+  }).sort((a,b)=>b.km-a.km).map(x=>x.row);
+  table({
+    head:[['Vehículo','Región','Viajes','Km','Km/día','% mov.','Paradas','Paradas +8h','Estado']],
+    body: vehBody.length ? vehBody : [['Sin datos','','','','','','','','']]
+  });
+
+  note('Mapa general de la flota: es interactivo y no puede volcarse al PDF. Los recorridos y paradas que muestra figuran completos en la Hoja 3 · Históricos.');
+
+  /* ============ HOJA 2 · PERMANENCIAS EN GEO-ZONAS ============ */
+  newSheet('Permanencias en Geo-Zonas', 'KPIs y ranking completo de permanencias por Geo-Zona');
+
+  const geoRows = buildGeoZoneStats(vehicles);
+  const geoTop = geoRows[0];
+  const vehiculosConSitio = new Set();
+  state.vehicles.forEach(v=>{
+    if(v.stops.some(s=>s.geoZona && s.identificada)) vehiculosConSitio.add(v.key);
+  });
+  kpis([
+    { label:'Geo-Zonas identificadas', value: fmtNum(geoRows.length,0), sub:'Sitios distintos detectados' },
+    { label:'Mayor permanencia acumulada', value: geoTop ? fmtHours(geoTop.totalMin) : '—', sub: geoTop ? geoTop.label : 'Sin datos' },
+    { label:'Paradas prolongadas (+8h)', value: fmtNum(geoRows.reduce((s,r)=>s+r.longStops,0),0), sub:'En Geo-Zonas identificadas' },
+    { label:'Vehículos con sitios propios', value: fmtNum(vehiculosConSitio.size,0), sub:'Con al menos una Geo-Zona identificada' }
+  ]);
+
+  section('Ranking de permanencias por Geo-Zona');
+  note('Criterio: tiempo total detenido por sitio identificado (se agrupan variantes de un mismo nombre). Perfil según duración promedio por visita: Base/pernocte de 8 h o más, Intermedio 2–8 h, Operativo breve menos de 2 h.');
+  table({
+    head:[['#','Geo-Zona','Región(es)','Visitas','Vehículos','Tiempo total','Prom. por visita','Paradas +8h','Perfil']],
+    body: geoRows.length ? geoRows.map((r,i)=>[
+      i+1, r.label, r.regiones, fmtNum(r.visits,0), fmtNum(r.vehiculos,0),
+      fmtHours(r.totalMin), fmtHours(r.avgMin), fmtNum(r.longStops,0), r.perfil
+    ]) : [['','Sin Geo-Zonas identificadas con el filtro actual.','','','','','','','']],
+    columnStyles:{ 0:{ cellWidth:24, halign:'right' } }
+  });
+  note('Mapa de Geo-Zonas y recorridos: es interactivo y no puede volcarse al PDF; las Geo-Zonas que dibuja son las de la tabla anterior.');
+
+  /* ============ HOJA 3 · HISTÓRICOS ============ */
+  newSheet('Históricos', 'Todos los viajes y paradas, tal cual el Excel de origen, vehículo por vehículo');
+
+  const histVehicles = vehicles.slice().sort((a,b)=>a.label.localeCompare(b.label));
+  const totalEventos = histVehicles.reduce((s,v)=>s+v.trips.length+v.stops.length, 0);
+  note(`Cada fila es un registro tal cual figura en el Excel de origen (Viajes o Paradas), intercalados en orden cronológico por vehículo, sin resumir ni recalcular nada. ${fmtNum(histVehicles.length,0)} vehículo(s) · ${fmtNum(totalEventos,0)} eventos (viajes + paradas) en el período y filtros activos.`);
+
+  if(histVehicles.length === 0){
+    note('No hay vehículos para mostrar con el filtro actual.');
+  }
+  histVehicles.forEach(v=>{
+    const events = buildVehicleTimeline(v);
+    section(`${v.label} — ${v.region} · ${fmtNum(events.length,0)} eventos`);
+    const body = events.map(e=>{
+      const r = e.raw || {};
+      if(e.tipo === 'viaje'){
+        return ['Viaje', pdfTxt(r.horaInicio), pdfTxt(r.ubicacionInicio), pdfTxt(r.horaFin), pdfTxt(r.ubicacionFin),
+                pdfTxt(r.duracion), pdfTxt(r.distancia), pdfTxt(r.velocidadMedia), '—', '—', '—'];
+      }
+      return ['Parada', pdfTxt(r.horaInicio), pdfTxt(r.ubicacion), pdfTxt(r.horaFin), '—',
+              pdfTxt(r.duracion), '—', '—', pdfTxt(r.odometro), pdfTxt(r.direccionCalle), pdfTxt(r.geoZona)];
+    });
+    table({
+      head:[['Tipo','Hora de inicio','Ubicación inicio','Hora de fin','Ubicación fin','Duración','Distancia','Vel. media','Odómetro','Dirección calle','Geo-Zona']],
+      body: body.length ? body : [['Sin eventos registrados en el período activo.','','','','','','','','','','']],
+      styles:{ fontSize:6.5, cellPadding:2 },
+      headStyles:{ fontSize:7 },
+      didParseCell: d=>{
+        if(d.section === 'body' && d.column.index === 0 && d.cell.raw === 'Viaje') d.cell.styles.textColor = [30,120,70];
+        if(d.section === 'body' && d.column.index === 0 && d.cell.raw === 'Parada') d.cell.styles.textColor = [186,18,18];
+      }
+    });
+  });
+  note('Mapa de los vehículos filtrados: es interactivo y no puede volcarse al PDF; los ingresos, salidas y recorridos que muestra son los registros de esta hoja.');
+
+  /* ============ HOJA 4 · ANÁLISIS DE INTERVENCIONES POR CLIENTE ============ */
+  newSheet('Análisis de intervenciones por Cliente', 'KPIs, indicadores por grupo, TTI, rankings, análisis automático, fichas de Geo-Zonas y línea temporal');
+
+  const allInterventions = buildInterventions(vehicles);
+  const interventions = chipInfo ? allInterventions.filter(iv=>iv.grupo === chipInfo.key) : allInterventions;
+  const generalCl = buildGeneralSummaryClientes(interventions);
+  const groupSummary = buildGroupSummary(interventions);
+  const geoStatsCl = buildClienteGeoStats(interventions);
+  const vehRankingCl = buildVehicleRankingClientes(interventions);
+
+  note(`Clasificación automática de cada Geo-Zona del reporte de Paradas según el segmento con el que empieza: SITIO = Grupo Telefónica · CLARO = Grupo Claro · ARSAT = Grupo ARSAT. Cada ingreso a una Geo-Zona clasificada es una intervención. Cliente incluido en esta hoja: ${chipInfo ? chipInfo.label : 'Todos'}.`);
+
+  section('Indicadores generales');
+  kpis([
+    { label:'Visitas (intervenciones)', value: fmtNum(generalCl.visitas,0), sub:'Período y filtro actual' },
+    { label:'Geo-Zonas visitadas', value: fmtNum(generalCl.geozonas,0), sub:'Sitios distintos' },
+    { label:'Vehículos con intervenciones', value: fmtNum(generalCl.vehiculos,0), sub:'Con al menos 1 visita' },
+    { label:'Distancia recorrida', value: fmtNum(generalCl.kmTotal,0)+' km', sub:'Entre intervenciones (traslados)' }
+  ]);
+  kpis([
+    { label:'Tiempo total de permanencia', value: fmtHours(generalCl.permTotalMin), sub:'Suma de todas las intervenciones' },
+    { label:'Tiempo promedio de permanencia', value: fmtNum(generalCl.permAvgMin,0)+' min', sub:'Por intervención' },
+    { label:'Tiempo total de traslado', value: fmtHours(generalCl.transTotalMin), sub:'Entre clientes consecutivos' },
+    { label:'Tiempo prom. de traslado', value: fmtNum(generalCl.transAvgMin,0)+' min', sub:'Por intervención' }
+  ]);
+
+  section('Indicadores de guardia (18:00 a 07:00 del día siguiente)');
+  kpis([
+    { label:'Visitas (guardia)', value: fmtNum(generalCl.guardia.visitas,0), sub:'Intervenciones con llegada en horario de guardia' },
+    { label:'Km de guardia', value: fmtNum(generalCl.guardia.kmTotal,0)+' km', sub:'Traslados hasta esas intervenciones' },
+    { label:'Horas de guardia', value: fmtNum(generalCl.guardia.horasTotal,1)+' h', sub:'Traslados hasta esas intervenciones' }
+  ]);
+
+  section('Indicadores por grupo');
+  table({
+    head:[['Grupo','Visitas','Geo-Zonas','Tiempo prom. llegada','Tiempo prom. permanencia','Máximo','Mínimo','Tiempo total trabajado','Vehículos']],
+    body: groupSummary.map(g=>[
+      g.label, fmtNum(g.visits,0), fmtNum(g.geozonas,0),
+      g.visits ? fmtNum(g.avgArrivalMin,0)+' min' : '—',
+      g.visits ? fmtNum(g.avgPermMin,0)+' min' : '—',
+      g.visits ? fmtNum(g.maxMin,0)+' min' : '—',
+      g.visits ? fmtNum(g.minMin,0)+' min' : '—',
+      fmtHours(g.totalWorkedMin), fmtNum(g.vehiculos,0)
+    ]),
+    styles:{ fontSize:8.5 }
+  });
+
+  section('Indicador propuesto — Tiempo Total de Intervención (TTI)');
+  note('TTI = Tiempo de traslado + Tiempo de permanencia en el cliente. Mide el ciclo completo entre el fin de una intervención y el fin de la siguiente.');
+  table({
+    head:[['Grupo','Traslado promedio','Permanencia promedio','TTI promedio']],
+    body: groupSummary.map(g=>{
+      const tti = g.avgArrivalMin + g.avgPermMin;
+      return [g.label,
+        g.visits ? fmtNum(g.avgArrivalMin,0)+' min' : '—',
+        g.visits ? fmtNum(g.avgPermMin,0)+' min' : '—',
+        g.visits ? fmtNum(tti,0)+' min' : '—'];
+    }),
+    styles:{ fontSize:8.5 },
+    columnStyles:{ 3:{ fontStyle:'bold' } }
+  });
+
+  section('Rankings');
+  const top20Visits = geoStatsCl.slice().sort((a,b)=>b.visits-a.visits).slice(0,20);
+  const top20Perm = geoStatsCl.slice().sort((a,b)=>b.avgPermMin-a.avgPermMin).slice(0,20);
+  const top20Arrival = geoStatsCl.filter(g=>g.avgArrivalMin>0).sort((a,b)=>b.avgArrivalMin-a.avgArrivalMin).slice(0,20);
+  const vehByCount = vehRankingCl.slice().sort((a,b)=>b.count-a.count).slice(0,10);
+  const vehByTrans = vehRankingCl.slice().sort((a,b)=>b.transSum-a.transSum).slice(0,10);
+  const vehByPerm = vehRankingCl.slice().sort((a,b)=>b.permSum-a.permSum).slice(0,10);
+  rankingPair(
+    { title:'Top 20 Geo-Zonas · más visitas', sub:'Cantidad de intervenciones registradas', colLabel:'Geo-Zona', valLabel:'Visitas',
+      rows: top20Visits.map(g=>[g.label, fmtNum(g.visits,0)]) },
+    { title:'Top 20 Geo-Zonas · mayor permanencia promedio', sub:'Minutos promedio por visita', colLabel:'Geo-Zona', valLabel:'Permanencia',
+      rows: top20Perm.map(g=>[g.label, fmtNum(g.avgPermMin,0)+' min']) }
+  );
+  rankingPair(
+    { title:'Top 20 Geo-Zonas · mayor tiempo promedio de llegada', sub:'Traslado promedio desde el cliente anterior', colLabel:'Geo-Zona', valLabel:'Llegada',
+      rows: top20Arrival.map(g=>[g.label, fmtNum(g.avgArrivalMin,0)+' min']) },
+    { title:'Vehículos · mayor cantidad de intervenciones', sub:'Total de visitas a clientes', colLabel:'Vehículo', valLabel:'Visitas',
+      rows: vehByCount.map(v=>[v.label, fmtNum(v.count,0)]) }
+  );
+  rankingPair(
+    { title:'Vehículos · mayor tiempo improductivo', sub:'Suma de traslados entre clientes', colLabel:'Vehículo', valLabel:'Traslados',
+      rows: vehByTrans.map(v=>[v.label, fmtHours(v.transSum)]) },
+    { title:'Vehículos · mayor tiempo efectivo de trabajo', sub:'Suma de permanencias en clientes', colLabel:'Vehículo', valLabel:'Permanencia',
+      rows: vehByPerm.map(v=>[v.label, fmtHours(v.permSum)]) }
+  );
+
+  section('Análisis automático');
+  bullets(buildConclusiones(interventions, groupSummary, geoStatsCl, vehRankingCl));
+
+  section('Fichas de Geo-Zonas de clientes');
+  note('Equivale a la ficha que se abre al seleccionar una Geo-Zona en el mapa o en la lista de la pestaña. El mapa interactivo no puede volcarse al PDF; las coordenadas de cada sitio figuran en esta tabla.');
+  table({
+    head:[['Geo-Zona','Grupo','Latitud','Longitud','Visitas','Vehículos','Primer ingreso','Último ingreso','Perm. prom.','Perm. máx.','Perm. mín.','Llegada prom.']],
+    body: geoStatsCl.length ? geoStatsCl.map(g=>[
+      g.label, g.grupoLabel, pdfCoord(g.lat), pdfCoord(g.lng), fmtNum(g.visits,0),
+      `${g.vehiculos.length}: ${g.vehiculos.join(', ')}`,
+      fmtDateTimeAr(g.first), fmtDateTimeAr(g.last),
+      fmtNum(g.avgPermMin,0)+' min', fmtNum(g.maxPermMin,0)+' min', fmtNum(g.minPermMin,0)+' min',
+      g.avgArrivalMin>0 ? fmtNum(g.avgArrivalMin,0)+' min' : '—'
+    ]) : [['Sin intervenciones con el filtro actual.','','','','','','','','','','','']],
+    styles:{ fontSize:6.8, cellPadding:2 },
+    headStyles:{ fontSize:7 }
+  });
+
+  section('Línea temporal de intervenciones');
+  note(`${fmtNum(interventions.length,0)} intervención(es), de la más reciente a la más antigua (en el PDF se incluyen todas, sin el tope de filas de la pantalla). "Cliente anterior" es la última parada registrada por ese vehículo antes de la intervención; traslado y distancia = suma de los viajes entre ambas paradas. Chofer: no disponible en los reportes de origen.`);
+  const timelineRows = interventions.slice().sort((a,b)=>b.llegada - a.llegada);
+  table({
+    head:[['Llegada','Salida','Grupo','Geo-Zona','Permanencia','Cliente anterior','Traslado','Distancia','Vehículo','Chofer','Duración total (TTI)']],
+    body: timelineRows.length ? timelineRows.map(iv=>[
+      fmtDateTimeAr(iv.llegada), fmtDateTimeAr(iv.salida), iv.grupoLabel, iv.geoLabel,
+      fmtNum(iv.permanenciaMin,0)+' min', iv.clienteAnterior || '—',
+      fmtNum(iv.trasladoMin,0)+' min', fmtNum(iv.trasladoKm,1)+' km',
+      iv.vehicle, pdfTxt(iv.chofer), fmtNum(iv.permanenciaMin + iv.trasladoMin,0)+' min'
+    ]) : [['Sin intervenciones para mostrar con el filtro actual.','','','','','','','','','','']],
+    styles:{ fontSize:6.8, cellPadding:2 },
+    headStyles:{ fontSize:7 }
+  });
+
+  /* ============ HOJA 5 · PERNOTES Y PRIMER DESTINO ============ */
+  newSheet('Pernotes y primer destino', 'KPIs, lugares de pernote, resumen por vehículo y detalle noche a noche');
+
+  const { nightly, summary: pernoteSummary } = buildPernotesData(vehicles);
+  note('Ventana de pernote: 18:00 hasta las 07:00 del día siguiente. Para cada vehículo y cada noche se toma la parada con más horas dentro de esa ventana; el primer destino de la jornada es la siguiente parada registrada.');
+  const totalNoches = nightly.length;
+  const identCount = nightly.filter(n=>n.identificadaPernote).length;
+  const anomalasPn = pernoteSummary.reduce((s,r)=>s + (r.totalNoches - r.nochesEnHabitual), 0);
+  const topMulti = pernoteSummary.slice().sort((a,b)=>b.lugaresDistintos-a.lugaresDistintos)[0];
+  kpis([
+    { label:'Noches analizadas', value: fmtNum(totalNoches,0), sub:'Vehículo × noche, período y filtro actual' },
+    { label:'Con lugar de pernote identificado', value: totalNoches ? fmtNum(identCount/totalNoches*100,0)+'%' : '—', sub:`${fmtNum(identCount,0)} de ${fmtNum(totalNoches,0)} noches` },
+    { label:'Pernotes fuera del lugar habitual', value: fmtNum(anomalasPn,0), sub:'Noches distintas del sitio más frecuente de ese vehículo' },
+    { label:'Vehículo con más lugares distintos', value: topMulti ? fmtNum(topMulti.lugaresDistintos,0) : '—', sub: topMulti ? `${topMulti.vehiculo} (${topMulti.lugaresDistintos} lugares distintos)` : 'Sin datos' }
+  ]);
+
+  section('Lugares de pernote');
+  note('Información del mapa de lugares de pernote (el mapa interactivo no puede volcarse al PDF). Uso: frecuente = 10 noches o más · ocasional = 2 a 9 noches · puntual = 1 noche.');
+  const lugares = new Map();
+  nightly.forEach(n=>{
+    if(!lugares.has(n.lugarPernoteKey)) lugares.set(n.lugarPernoteKey, { label:n.lugarPernote, noches:0, vehiculos:new Set(), coord:n.coord, identificada:n.identificadaPernote });
+    const l = lugares.get(n.lugarPernoteKey);
+    l.noches++;
+    l.vehiculos.add(n.vehiculo);
+    if(!l.coord && n.coord) l.coord = n.coord;
+  });
+  const lugaresRows = Array.from(lugares.values()).sort((a,b)=>b.noches-a.noches);
+  table({
+    head:[['Lugar de pernote','Noches','Uso','Vehículos','Latitud','Longitud']],
+    body: lugaresRows.length ? lugaresRows.map(l=>[
+      l.label + (l.identificada ? '' : ' (sin zona)'), fmtNum(l.noches,0),
+      l.noches >= 10 ? 'Frecuente' : (l.noches >= 2 ? 'Ocasional' : 'Puntual'),
+      Array.from(l.vehiculos).join(', '),
+      l.coord ? pdfCoord(l.coord[0]) : '—', l.coord ? pdfCoord(l.coord[1]) : '—'
+    ]) : [['Sin datos para el filtro actual.','','','','','']],
+    styles:{ fontSize:7.5 }
+  });
+
+  section('Resumen por vehículo');
+  table({
+    head:[['Vehículo','Región','Lugar de pernote habitual','Noches en ese lugar','Total noches','% en lugar habitual','Lugares distintos','Primer destino más frecuente']],
+    body: pernoteSummary.length ? pernoteSummary.map(r=>[
+      r.vehiculo, r.region, r.lugarHabitual, fmtNum(r.nochesEnHabitual,0), fmtNum(r.totalNoches,0),
+      fmtNum(r.pctHabitual,0)+'%', fmtNum(r.lugaresDistintos,0), r.primerDestinoFrecuente
+    ]) : [['Sin datos para el filtro actual.','','','','','','','']],
+    styles:{ fontSize:7.5 }
+  });
+
+  section('Detalle noche a noche');
+  const nightlySorted = nightly.slice().sort((a,b)=> b.fechaNoche - a.fechaNoche || a.vehiculo.localeCompare(b.vehiculo));
+  table({
+    head:[['Vehículo','Región','Noche (fecha)','Lugar de pernote','Horas pernotando','Hora de salida','Primer destino de la jornada','Hora de llegada','Duración del primer viaje']],
+    body: nightlySorted.length ? nightlySorted.map(n=>[
+      n.vehiculo, n.region, fmtDateDMY(n.fechaNoche),
+      n.lugarPernote + (n.identificadaPernote ? '' : ' (sin zona)'),
+      fmtHours(n.horasPernotando*60),
+      n.horaSalida ? n.horaSalida.toLocaleString('es-AR') : '—',
+      n.primerDestino,
+      n.horaLlegada ? n.horaLlegada.toLocaleString('es-AR') : '—',
+      n.duracionViajeMin!=null ? fmtHours(n.duracionViajeMin) : '—'
+    ]) : [['Sin datos para el filtro actual.','','','','','','','','']],
+    styles:{ fontSize:6.8, cellPadding:2 },
+    headStyles:{ fontSize:7 }
+  });
+
+  /* ---------------- Índice en la portada ---------------- */
+  doc.setPage(1);
+  y = tocY;
+  section('Contenido del informe');
+  table({
+    head:[['Hoja','Contenido','Página']],
+    body: sheets.map((s,i)=>[`${i+1}. ${s.title}`, s.desc, String(s.page)]),
+    theme:'grid',
+    styles:{ fontSize:9, cellPadding:4 },
+    columnStyles:{ 0:{ cellWidth:230, fontStyle:'bold' }, 2:{ cellWidth:50, halign:'center' } }
+  });
+
+  /* ---------------- Encabezado y pie en todas las páginas ---------------- */
+  const pageCount = doc.internal.getNumberOfPages();
+  for(let i=1; i<=pageCount; i++){
+    doc.setPage(i);
+    let sheetName = 'Portada';
+    sheets.forEach((s,k)=>{ if(s.page <= i) sheetName = `Hoja ${k+1} · ${s.title}`; });
+    doc.setFontSize(8);
+    doc.setTextColor(140,140,140);
+    if(i > 1){
+      doc.text('Informe de Auditoría — Flota GPS', M, 30);
+      doc.text(sheetName, pageWidth - M, 30, { align:'right' });
+      doc.setDrawColor(220,226,235);
+      doc.setLineWidth(0.5);
+      doc.line(M, 38, pageWidth - M, 38);
+    }
+    doc.text(`Panel de Viajes y Paradas — Flota GPS · Generado ${generatedAt}`, M, pageHeight - 20);
+    doc.text(`Página ${i} de ${pageCount}`, pageWidth - M, pageHeight - 20, { align:'right' });
+  }
+
+  const fname = `Informe_Auditoria_Flota_${new Date().toISOString().slice(0,10)}.pdf`;
+  doc.save(fname);
 }
 
 /* ============================================================
