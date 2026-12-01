@@ -1568,6 +1568,7 @@ const state = {
   regions: new Map(),    // region -> aggregated object
   duplicateStats: null,  // { viajes, paradas } — registros omitidos por duplicado en la última carga
   lastUploadError: null, // texto del último error real de Supabase (no confundir con duplicados)
+  uploadWarnings: null,  // avisos de la última carga: archivos no reconocidos o filas descartadas
   cacheNote: null,       // texto sobre la copia local (caché) que se está mostrando, o null
   snapshotInfo: null,    // { savedAt } — si el archivo abierto es una "vista guardada", no viene de Supabase
   periodDays: 29.4,
@@ -1665,9 +1666,20 @@ function parseDurationMinutes(str){
 }
 
 // "63.9 Km" / "30.0 m" -> km (float)
+// Deja un número de texto listo para parseFloat, reconociendo solo el formato:
+// - argentino, con coma decimal y punto de miles: "35.890,6 km", "10,7 km"
+// - argentino entero con punto de miles: "35.932 km", "1.234 km"
+// - con punto decimal (reportes viejos): "63.9 Km", "24763.8 Km"
+function normalizeNumberText(str){
+  const s = String(str).trim();
+  if(s.indexOf(',') > -1) return s.replace(/\./g, '').replace(',', '.');
+  if(/^\d{1,3}(\.\d{3})+(?![\d.])/.test(s)) return s.replace(/\./g, '');
+  return s;
+}
+
 function parseDistanceKm(str){
   if(!str) return 0;
-  const s = String(str).trim().replace(',', '.');
+  const s = normalizeNumberText(str);
   const m = s.match(/([\d.]+)\s*(km|m)\b/i);
   if(!m) return 0;
   const val = parseFloat(m[1]);
@@ -1693,7 +1705,7 @@ function parseCoordPair(str){
 // "49 km/h" -> 49
 function parseSpeed(str){
   if(!str) return 0;
-  const m = String(str).match(/([\d.]+)/);
+  const m = normalizeNumberText(str).match(/([\d.]+)/);
   return m ? parseFloat(m[1]) : 0;
 }
 
@@ -1795,6 +1807,12 @@ function detectWorkbookType(wb){
   const tipo = rows[1] ? String(rows[1][1] || '').trim().toLowerCase() : '';
   if(tipo.indexOf('viaje') > -1) return 'viajes';
   if(tipo.indexOf('parada') > -1) return 'paradas';
+  // Respaldo: reconocerlo por las columnas de la tabla.
+  const tabla = findTableHeader(rows);
+  if(tabla){
+    if('distancia' in tabla.col) return 'viajes';
+    if('odometro' in tabla.col) return 'paradas';
+  }
   return null;
 }
 
@@ -1871,6 +1889,7 @@ async function insertRows(tabla, rows){
 // al sumar junio/julio/agosto). Acá se pagina con .range() hasta traer
 // la tabla completa.
 const FETCH_PAGE_SIZE = 1000;
+const FETCH_CONCURRENCY = 4;
 
 // Pide solo el total de filas (head:true: no trae datos, es muy liviano).
 // Devuelve null si hubo error (sin conexión, Supabase caído, etc.).
@@ -1901,20 +1920,25 @@ async function fetchAllRows(tabla, knownTotal){
   if(total === 0) return { rows: [], ok: true };
 
   const pageCount = Math.ceil(total / FETCH_PAGE_SIZE);
-  const pagePromises = [];
-  for(let i = 0; i < pageCount; i++){
-    const from = i * FETCH_PAGE_SIZE;
-    const to = from + FETCH_PAGE_SIZE - 1;
-    pagePromises.push(
-      supa.from(tabla)
-        .select('dominio,region,inicio,data')
-        .order('inicio', { ascending: true })
-        .order('dominio', { ascending: true })
-        .range(from, to)
-    );
-  }
+  const fetchPage = i => supa.from(tabla)
+    .select('dominio,region,inicio,data')
+    .order('inicio', { ascending: true })
+    .order('dominio', { ascending: true })
+    .range(i * FETCH_PAGE_SIZE, (i + 1) * FETCH_PAGE_SIZE - 1);
 
-  const results = await Promise.all(pagePromises);
+  // De a FETCH_CONCURRENCY tandas a la vez (pedirlas todas juntas satura la
+  // base y algunas fallaban por tiempo), con un reintento si alguna falla.
+  const results = new Array(pageCount);
+  let next = 0;
+  async function worker(){
+    while(next < pageCount){
+      const i = next++;
+      let res = await fetchPage(i);
+      if(res.error) res = await fetchPage(i);
+      results[i] = res;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, pageCount) }, worker));
   const allRows = [];
   let ok = true;
   for(const { data, error } of results){
@@ -1939,90 +1963,154 @@ async function fetchVehiculosLabelMap(){
   return map;
 }
 
-// Recorre un workbook de Viajes y arma las filas listas para insertar en
-// Supabase (columna `data` en formato JSON con todo lo que no forma parte
-// de la clave dominio+inicio), más la ficha de cada vehículo encontrado.
-function extractViajes(wb){
-  const rows = [];
-  const vehiculos = new Map();
-  wb.SheetNames.forEach(name=>{
-    const sheetData = sheetRows(wb.Sheets[name]);
-    if(sheetData.length < 8) return;
-    const dispositivo = sheetData[2] ? sheetData[2][1] : name;
-    const grupo = sheetData[3] ? sheetData[3][1] : null;
-    const dominio = getVehicleKey(dispositivo || name);
-    const region = cleanLabel(grupo) || 'SIN REGIÓN';
-    const label = cleanLabel(dispositivo || name);
-    vehiculos.set(dominio, { dominio, region, label });
-    for(let i=7; i<sheetData.length; i++){
-      const r = sheetData[i];
-      if(!r || !r[0]) continue;
-      const inicio = parseDateTime(r[0]);
-      if(!inicio) continue;
-      rows.push({
-        dominio,
-        region,
-        inicio: inicio.toISOString(),
-        data: {
-          fin: parseDateTime(r[2]),
-          durMin: parseDurationMinutes(r[4]),
-          km: parseDistanceKm(r[5]),
-          velocidad: parseSpeed(r[6]),
-          coordInicio: parseCoordPair(r[1]),
-          coordFin: parseCoordPair(r[3]),
-          raw: {
-            horaInicio: r[0] || '', ubicacionInicio: r[1] || '', horaFin: r[2] || '',
-            ubicacionFin: r[3] || '', duracion: r[4] || '', distancia: r[5] || '', velocidadMedia: r[6] || ''
-          }
-        }
-      });
-    }
-  });
-  return { rows, vehiculos };
+// Normaliza un encabezado de columna para compararlo sin depender de
+// mayúsculas, tildes ni espacios: "Hora de inicio" -> "hora de inicio",
+// "Odómetro" -> "odometro".
+function normHeader(s){
+  return cleanLabel(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
-// Igual que extractViajes, pero para el reporte de Paradas.
-function extractParadas(wb){
-  const rows = [];
-  const vehiculos = new Map();
-  wb.SheetNames.forEach(name=>{
-    const sheetData = sheetRows(wb.Sheets[name]);
-    if(sheetData.length < 8) return;
-    const dispositivo = sheetData[2] ? sheetData[2][1] : name;
-    const grupo = sheetData[3] ? sheetData[3][1] : null;
-    const dominio = getVehicleKey(dispositivo || name);
-    const region = cleanLabel(grupo) || 'SIN REGIÓN';
-    const label = cleanLabel(dispositivo || name);
-    vehiculos.set(dominio, { dominio, region, label });
-    for(let i=7; i<sheetData.length; i++){
-      const r = sheetData[i];
-      if(!r || !r[0]) continue;
-      const inicio = parseDateTime(r[0]);
-      if(!inicio) continue;
-      const direccion = r[5] || '';
-      const geoZona = r[6] || '';
-      rows.push({
-        dominio,
-        region,
-        inicio: inicio.toISOString(),
-        data: {
-          fin: parseDateTime(r[2]),
-          durMin: parseDurationMinutes(r[3]),
-          odometro: parseOdometerKm(r[4]),
-          direccion,
-          geoZona,
-          identificada: isZoneIdentified(geoZona, direccion),
-          coord: parseCoordPair(r[1]),
-          raw: {
-            horaInicio: r[0] || '', ubicacion: r[1] || '', horaFin: r[2] || '',
-            duracion: r[3] || '', odometro: r[4] || '', direccionCalle: r[5] || '', geoZona: r[6] || ''
-          }
-        }
-      });
+// El sistema GPS exporta los reportes en dos formatos:
+// - VIEJO (hasta octubre 2026): una hoja por vehículo; el nombre del
+//   dispositivo en B3, el grupo en B4 y los registros debajo de la fila
+//   de encabezados "Hora de inicio".
+// - TABLA (desde noviembre 2026): una sola hoja con todos los vehículos;
+//   una fila de encabezados ("Dispositivo", "Grupo", "Hora de inicio"…) y
+//   debajo un registro por fila, con el dispositivo y el grupo en cada una.
+//   Los dos formatos traen números con formato argentino (35.890,6 km).
+// Devuelve { index, col } si la hoja es formato tabla (col: encabezado
+// normalizado -> número de columna), o null si es formato viejo.
+function findTableHeader(rows){
+  for(let i=0; i<Math.min(rows.length, 15); i++){
+    const r = rows[i];
+    if(!r) continue;
+    const h = r.map(normHeader);
+    if(h.indexOf('dispositivo') > -1 && h.indexOf('hora de inicio') > -1){
+      const col = {};
+      h.forEach((name, idx)=>{ if(name && !(name in col)) col[name] = idx; });
+      return { index: i, col };
+    }
+  }
+  return null;
+}
+
+// Arma la fila de 'viajes' lista para Supabase a partir de los campos ya
+// ubicados (sirve para los dos formatos).
+function buildViajeRow(rows, vehiculos, dispositivo, grupo, f){
+  const inicio = parseDateTime(f.horaInicio);
+  if(!inicio) return false;
+  const dominio = getVehicleKey(dispositivo);
+  const region = cleanLabel(grupo) || 'SIN REGIÓN';
+  if(!vehiculos.has(dominio)) vehiculos.set(dominio, { dominio, region, label: cleanLabel(dispositivo) });
+  rows.push({
+    dominio,
+    region,
+    inicio: inicio.toISOString(),
+    data: {
+      fin: parseDateTime(f.horaFin),
+      durMin: parseDurationMinutes(f.duracion),
+      km: parseDistanceKm(f.distancia),
+      velocidad: parseSpeed(f.velocidadMedia),
+      coordInicio: parseCoordPair(f.ubicacionInicio),
+      coordFin: parseCoordPair(f.ubicacionFin),
+      raw: {
+        horaInicio: f.horaInicio || '', ubicacionInicio: f.ubicacionInicio || '', horaFin: f.horaFin || '',
+        ubicacionFin: f.ubicacionFin || '', duracion: f.duracion || '', distancia: f.distancia || '', velocidadMedia: f.velocidadMedia || ''
+      }
     }
   });
-  return { rows, vehiculos };
+  return true;
 }
+
+// Igual que buildViajeRow, para 'paradas'.
+function buildParadaRow(rows, vehiculos, dispositivo, grupo, f){
+  const inicio = parseDateTime(f.horaInicio);
+  if(!inicio) return false;
+  const dominio = getVehicleKey(dispositivo);
+  const region = cleanLabel(grupo) || 'SIN REGIÓN';
+  if(!vehiculos.has(dominio)) vehiculos.set(dominio, { dominio, region, label: cleanLabel(dispositivo) });
+  const direccion = f.direccionCalle || '';
+  const geoZona = f.geoZona || '';
+  rows.push({
+    dominio,
+    region,
+    inicio: inicio.toISOString(),
+    data: {
+      fin: parseDateTime(f.horaFin),
+      durMin: parseDurationMinutes(f.duracion),
+      odometro: parseOdometerKm(f.odometro),
+      direccion,
+      geoZona,
+      identificada: isZoneIdentified(geoZona, direccion),
+      coord: parseCoordPair(f.ubicacion),
+      raw: {
+        horaInicio: f.horaInicio || '', ubicacion: f.ubicacion || '', horaFin: f.horaFin || '',
+        duracion: f.duracion || '', odometro: f.odometro || '', direccionCalle: direccion, geoZona: geoZona
+      }
+    }
+  });
+  return true;
+}
+
+// Recorre un workbook (de Viajes o de Paradas, en cualquiera de los dos
+// formatos) y arma las filas listas para insertar en Supabase, más la ficha
+// de cada vehículo. stats cuenta los registros leídos y los descartados
+// (fecha ilegible o sin dispositivo), para poder avisarlo en pantalla en
+// vez de perderlos en silencio.
+function extractRegistros(wb, tipo){
+  const rows = [];
+  const vehiculos = new Map();
+  const stats = { leidas: 0, descartadas: 0 };
+  const build = tipo === 'viajes' ? buildViajeRow : buildParadaRow;
+
+  wb.SheetNames.forEach(name=>{
+    const sheetData = sheetRows(wb.Sheets[name]);
+    const tabla = findTableHeader(sheetData);
+
+    if(tabla){
+      const c = tabla.col;
+      for(let i=tabla.index+1; i<sheetData.length; i++){
+        const r = sheetData[i];
+        if(!r) continue;
+        const v = key => (c[key] !== undefined ? r[c[key]] : null);
+        const dispositivo = v('dispositivo');
+        const horaInicio = v('hora de inicio');
+        if(!dispositivo && !horaInicio) continue; // fila vacía
+        stats.leidas++;
+        const f = tipo === 'viajes'
+          ? { horaInicio, ubicacionInicio: v('ubicacion inicio'), horaFin: v('hora de fin'), ubicacionFin: v('ubicacion fin'),
+              duracion: v('duracion'), distancia: v('distancia'), velocidadMedia: v('velocidad media') }
+          : { horaInicio, ubicacion: v('ubicacion'), horaFin: v('hora de fin'), duracion: v('duracion'),
+              odometro: v('odometro'), direccionCalle: v('direccion'), geoZona: v('geozona') };
+        if(!dispositivo || !build(rows, vehiculos, dispositivo, v('grupo'), f)) stats.descartadas++;
+      }
+      return;
+    }
+
+    // Formato viejo: una hoja por vehículo. Los registros empiezan justo
+    // debajo de la fila "Hora de inicio" (antes se arrancaba siempre en la
+    // fila 8 y se perdía el primer registro de cada vehículo).
+    const header = sheetData.findIndex(r=>r && normHeader(r[0]) === 'hora de inicio');
+    if(header < 0) return;
+    const dispositivo = (sheetData[2] && sheetData[2][1]) || name;
+    const grupo = sheetData[3] ? sheetData[3][1] : null;
+    for(let i=header+1; i<sheetData.length; i++){
+      const r = sheetData[i];
+      if(!r || !r[0]) continue;
+      stats.leidas++;
+      const f = tipo === 'viajes'
+        ? { horaInicio: r[0], ubicacionInicio: r[1], horaFin: r[2], ubicacionFin: r[3],
+            duracion: r[4], distancia: r[5], velocidadMedia: r[6] }
+        : { horaInicio: r[0], ubicacion: r[1], horaFin: r[2], duracion: r[3],
+            odometro: r[4], direccionCalle: r[5], geoZona: r[6] };
+      if(!build(rows, vehiculos, dispositivo, grupo, f)) stats.descartadas++;
+    }
+  });
+  return { rows, vehiculos, stats };
+}
+
+function extractViajes(wb){ return extractRegistros(wb, 'viajes'); }
+function extractParadas(wb){ return extractRegistros(wb, 'paradas'); }
 
 // Reconstruye state.vehicles a partir de las filas ya guardadas en
 // Supabase (esto reemplaza al viejo "reprocesar los archivos .xlsx en
@@ -5241,7 +5329,9 @@ async function loadAllFromSupabaseAndRender(){
     fetchAllRows('paradas', countParadas)
   ]);
   buildVehiclesFromRows(resViajes.rows, resParadas.rows, labelMap);
-  state.cacheNote = null;
+  state.cacheNote = (resViajes.ok && resParadas.ok)
+    ? null
+    : '⚠ no se pudieron leer todos los datos de la base: recargá la página';
   state.autoLatestMonthPending = true; // llegaron datos nuevos: volver al mes más reciente
   renderDashboardFromLoadedData();
   updateUploadStatus(false);
@@ -5440,6 +5530,9 @@ function updateUploadStatus(){
     if(dup.paradas) partes.push(`${dup.paradas} parada${dup.paradas===1?'':'s'}`);
     text += ` · Se omitieron ${partes.join(' y ')} duplicados (ya estaban cargados)`;
   }
+  if(state.uploadWarnings){
+    text += ` · ⚠ ${state.uploadWarnings}`;
+  }
   if(state.lastUploadError){
     text += ` · ⚠ Error al guardar en Supabase: ${state.lastUploadError}`;
   }
@@ -5461,6 +5554,7 @@ els.fileUpload.addEventListener('change', function(e){
     els.fileUpload.value = '';
     return;
   }
+  state.uploadWarnings = null;
   els.labelUpload.textContent = 'Leyendo y guardando en la base…';
   els.dotUpload.classList.remove('ok');
   els.dotUpload.classList.add('pending');
@@ -5472,20 +5566,23 @@ els.fileUpload.addEventListener('change', function(e){
       const viajesRows = [];
       const paradasRows = [];
 
+      const avisos = [];
+      let descartadas = 0;
       results.forEach(function(r){
         const tipo = detectWorkbookType(r.wb);
-        if(tipo === 'viajes'){
-          const ext = extractViajes(r.wb);
-          viajesRows.push(...ext.rows);
-          ext.vehiculos.forEach((v,k)=>vehiculosMap.set(k,v));
-        } else if(tipo === 'paradas'){
-          const ext = extractParadas(r.wb);
-          paradasRows.push(...ext.rows);
-          ext.vehiculos.forEach((v,k)=>vehiculosMap.set(k,v));
-        } else {
+        if(tipo !== 'viajes' && tipo !== 'paradas'){
           console.warn('No se pudo determinar si el archivo es de Viajes o Paradas:', r.file.name);
+          avisos.push(`no se reconoció el formato de "${r.file.name}"`);
+          return;
         }
+        const ext = extractRegistros(r.wb, tipo);
+        (tipo === 'viajes' ? viajesRows : paradasRows).push(...ext.rows);
+        ext.vehiculos.forEach((v,k)=>vehiculosMap.set(k,v));
+        descartadas += ext.stats.descartadas;
+        if(ext.rows.length === 0) avisos.push(`"${r.file.name}" no tiene registros que se puedan leer`);
       });
+      if(descartadas > 0) avisos.push(`se descartaron ${descartadas} fila${descartadas===1?'':'s'} con fecha ilegible`);
+      state.uploadWarnings = avisos.length ? avisos.join(' · ') : null;
 
       const vehiculosRes = await upsertVehiculos(vehiculosMap);
       if(vehiculosRes.error){
